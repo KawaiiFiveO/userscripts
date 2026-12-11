@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Uncheck Marketing Opt-ins
 // @namespace    https://github.com/KawaiiFiveO/userscripts
-// @version      1.0
-// @description  Finds pre-ticked "send me news and deals" style checkboxes (newsletters, marketing emails/SMS, partner offers) on any site and unchecks them once. Works with native and custom (icon-based) checkboxes.
+// @version      1.3
+// @description  Finds pre-ticked "send me news and deals" style checkboxes (newsletters, marketing emails/SMS, partner offers, "save my info for a faster checkout" accounts) and shipping protection add-ons on any site and unchecks them once. Works with native and custom (icon-based) checkboxes, switches, and toggle buttons. Opt-ins that apply unless declined ("By paying, you agree to...") get their "Not now" button clicked, shipping protection already in the cart is removed, and "Checkout without protection" buttons are pointed out.
 // @author       OneHalf
 // @license      0BSD
 // @match        *://*/*
@@ -14,8 +14,8 @@
 (function () {
     'use strict';
 
-    // 'uncheck'   = untick pre-ticked marketing boxes and tell you
-    // 'highlight' = only outline them and tell you; you untick yourself
+    // 'uncheck'   = untick pre-ticked boxes, decline, or remove, and tell you
+    // 'highlight' = only outline them and tell you; you act yourself
     const MODE = 'uncheck';
     const LOG = '[Untick Marketing]';
 
@@ -31,7 +31,21 @@
         /\b(?:offers?|deals|promotions?|promos?|discounts?|coupons?|sales events?)\b/i,
         /\bsubscribe (?:me )?to (?:our |the )?(?:newsletter|e-?mails?|mailing list|updates|news)\b/i,
         /\b(?:third[- ]part(?:y|ies)|partners?)\b.*\b(?:contact|offers?|marketing|share)\b/i,
+        // Account sign-ups bundled into checkout, e.g. Shopify's Shop account
+        /\bfaster checkout\b/i,
+        /\bShop account\b/i,
     ];
+
+    // Paid add-ons like Route or ShipInsure
+    const PROTECTION = [
+        /\b(?:shipping|package|parcel|delivery|order|shipment) (?:protection|insurance|guarantee)\b/i,
+        /\bshipinsure\b/i,
+        /\b(?:loss|lost|damaged?|theft|stolen)\b[^.]{0,30}\b(?:loss|lost|damaged?|theft|stolen)\b/i,
+    ];
+
+    // Switches and toggle buttons are also used for filters ("Deals", "Show offers only"),
+    // so a marketing label on one must also read as a consent statement.
+    const CONSENT = /\b(?:me|my|I|I'd|I'm|I'll)\b|\b(?:e-?mails?|sms|texts?|text messages)\b/i;
 
     // If any of these match, do nothing. Skipping is always safe; acting on an
     // inverted label ("do NOT send me offers") would opt you IN.
@@ -50,17 +64,24 @@
 
     const clean = (s) => String(s || '').replace(/\s+/g, ' ').trim();
 
-    function isMarketingText(text) {
-        if (!text || text.length > 600) return false;
+    // 'marketing', 'protection', or null
+    function classify(text) {
+        if (!text || text.length > 600) return null;
         const core = text.replace(BOILERPLATE, ' ');
-        if (SKIP.some((r) => r.test(core))) return false;
-        return MARKETING.some((r) => r.test(core));
+        if (SKIP.some((r) => r.test(core))) return null;
+        if (PROTECTION.some((r) => r.test(core))) return 'protection';
+        if (MARKETING.some((r) => r.test(core))) return 'marketing';
+        return null;
     }
+
+    const NOUN = { marketing: 'marketing opt-in', protection: 'shipping protection' };
 
     // ==========================================
     // 2. FINDING CHECKBOXES
     // ==========================================
-    const NATIVE = 'input[type="checkbox"], [role="checkbox"]';
+    const TOGGLE = '[role="switch"], button[aria-pressed]';
+    const NATIVE = 'input[type="checkbox"], [role="checkbox"], ' + TOGGLE;
+    const BUTTON = 'button, [role="button"], a, input[type="button"], input[type="submit"]';
     // Icon tokens like "check", "check-24", "__check", "#checkmark", "tick" (but not "checkbox")
     const TICK_TOKEN = /(?:^|[\s_#-])(?:check|checkmark|checked|tick)(?:$|[\s_-]|\d)/i;
     // Icons for the UNticked state ("check-empty", "unchecked", "check-square-outline"...).
@@ -148,7 +169,8 @@
     // ==========================================
     function nativeChecked(control) {
         if (control instanceof HTMLInputElement) return control.checked;
-        return control.getAttribute('aria-checked') === 'true';
+        if (control.hasAttribute('aria-checked')) return control.getAttribute('aria-checked') === 'true';
+        return control.getAttribute('aria-pressed') === 'true';
     }
 
     // true / false, or null when we can't tell (then we do nothing)
@@ -193,15 +215,33 @@
     // ==========================================
     // 4. RESPECT THE USER'S OWN CHOICE
     // ==========================================
-    // If you click any marketing checkbox yourself, the script stops touching
-    // marketing boxes on this page. Its own clicks are untrusted, so they don't count.
-    let userChoseMarketing = false;
+    // If you click a marketing checkbox yourself, the script stops touching marketing
+    // opt-ins on this page. If you click a shipping protection checkbox, a button naming
+    // shipping protection, or its cart Remove button, the script stops touching shipping
+    // protection on this site for the rest of the tab's session, since the cart and
+    // checkout are separate pages. Its own clicks are untrusted, so they don't count.
+    const PROTECTION_KEY = 'untick-marketing:user-chose-protection';
+    const userChose = { marketing: false, protection: false };
+    try { userChose.protection = sessionStorage.getItem(PROTECTION_KEY) === '1'; } catch (e) { /* storage blocked */ }
+
+    function choose(kind) {
+        userChose[kind] = true;
+        if (kind !== 'protection') return;
+        try { sessionStorage.setItem(PROTECTION_KEY, '1'); } catch (e) { /* storage blocked */ }
+    }
+
     document.addEventListener('click', (e) => {
         if (!e.isTrusted || !(e.target instanceof Element)) return;
         const t = e.target;
         const label = t.closest('label');
         const box = t.closest(NATIVE) || (label && label.control) || boxContainerOf(t, true) || label;
-        if (box && isMarketingText(textFor(box))) userChoseMarketing = true;
+        const boxKind = box && classify(textFor(box));
+        if (boxKind) choose(boxKind);
+
+        const btn = t.closest(BUTTON);
+        if (btn && !box && (classify(buttonLabel(btn)) === 'protection' || protectionItemOf(btn))) {
+            choose('protection');
+        }
     }, true);
 
     // ==========================================
@@ -227,21 +267,23 @@
     }
 
     function handle(el, isNative) {
-        if (handled.has(el) || userChoseMarketing) return;
+        if (handled.has(el)) return;
         if (isNative && el.disabled) return;
 
         const checked = isNative ? nativeChecked(el) : customChecked(el);
         if (checked !== true) return;
 
         const text = textFor(el);
-        if (!isMarketingText(text)) return;
+        const kind = classify(text);
+        if (!kind || userChose[kind]) return;
+        if (kind === 'marketing' && isNative && el.matches(TOGGLE) && !CONSENT.test(text)) return;
 
         handled.add(el);
         const target = highlightTarget(el, isNative);
 
         if (MODE !== 'uncheck') {
             outline(target, '#f59e0b');
-            toast('Pre-ticked marketing opt-in found', text);
+            toast(`Pre-ticked ${NOUN[kind]} found`, text);
             console.log(LOG, 'Found pre-ticked opt-in:', text, el);
             return;
         }
@@ -258,26 +300,196 @@
             const stillChecked = isNative ? nativeChecked(el) : customChecked(el);
             if (stillChecked === true) {
                 outline(target, '#ef4444');
-                toast("Couldn't untick this marketing opt-in, please untick it yourself", text);
+                toast(`Couldn't untick this ${NOUN[kind]}, please untick it yourself`, text);
                 console.warn(LOG, 'Failed to untick:', text, el);
             } else {
                 outline(target, '#f59e0b');
-                toast('Unticked marketing opt-in', text);
+                toast(`Unticked ${NOUN[kind]}`, text);
                 console.log(LOG, 'Unticked:', text, el);
             }
         }, 400);
     }
 
+    // ==========================================
+    // 6. DECLINE BUTTONS
+    // ==========================================
+    // Opt-ins that apply unless declined, e.g. Shopify's "By paying, you agree to create
+    // a Shop account" with a "Not now" button
+    const DECLINE = /^(?:not now|no,? thanks?|no,? thank you|maybe later|not interested|skip)$/i;
+    const IMPLIED_CONSENT = /\b(?:you|I) (?:agree|consent)\b|\bby (?:paying|placing|continuing|completing|checking out|clicking|submitting)\b/i;
+    // Each opt-in is declined once per page, even if re-rendered with a new button.
+    const declinedTexts = new Set();
+
+    function textExcept(node, skip) {
+        const parts = [];
+        const walker = document.createTreeWalker(node, NodeFilter.SHOW_TEXT);
+        for (let t = walker.nextNode(); t; t = walker.nextNode()) {
+            if (!skip.contains(t)) parts.push(t.data);
+        }
+        return clean(parts.join(' '));
+    }
+
+    // Text next to the button, without crossing into a checkbox's label
+    function declineContext(btn) {
+        for (let node = btn.parentElement, depth = 0; node && node !== document.body && depth < 4; node = node.parentElement, depth++) {
+            if (countBoxes(node) > 0) break;
+            const text = textExcept(node, btn);
+            if (text.length > 600) break;
+            if (text) return { node, text };
+        }
+        return null;
+    }
+
+    function isDeclineLabel(btn) {
+        const own = btn.textContent;
+        return own.length <= 40 && DECLINE.test(clean(own).replace(/[.!]$/, ''));
+    }
+
+    function handleDecline(btn) {
+        if (handled.has(btn) || btn.disabled) return;
+        if (!isDeclineLabel(btn) || !isVisible(btn)) return;
+
+        const context = declineContext(btn);
+        if (!context || !IMPLIED_CONSENT.test(context.text)) return;
+        const kind = classify(context.text);
+        if (!kind || userChose[kind]) return;
+        handled.add(btn);
+        if (declinedTexts.has(context.text)) return;
+        declinedTexts.add(context.text);
+
+        if (MODE !== 'uncheck') {
+            outline(context.node, '#f59e0b');
+            toast('Opt-in found that applies unless declined', context.text);
+            console.log(LOG, 'Found opt-in with decline button:', context.text, btn);
+            return;
+        }
+
+        clickElement(btn);
+        // Shopify keeps the button and swaps its text ("Not now" to "Save") and the
+        // agreement line; either change means the decline worked.
+        setTimeout(() => {
+            const stillOffered = btn.isConnected && isVisible(btn) && isDeclineLabel(btn)
+                && IMPLIED_CONSENT.test(textExcept(context.node, btn));
+            if (stillOffered) {
+                outline(context.node, '#ef4444');
+                toast("Couldn't decline this opt-in, please decline it yourself", context.text);
+                console.warn(LOG, 'Failed to decline:', context.text, btn);
+            } else {
+                toast('Declined opt-in', context.text);
+                console.log(LOG, 'Declined:', context.text, btn);
+            }
+        }, 400);
+    }
+
+    // ==========================================
+    // 7. SHIPPING PROTECTION IN THE CART
+    // ==========================================
+    const REMOVE = /^(?:remove|delete)\b/i;
+    const WITHOUT_PROTECTION = /\bwithout\b.*\b(?:protection|insurance)\b/i;
+    const PRICE = /\d[.,]\d{2}\b/;
+    // Apps can re-add protection on every cart load; after this many removals in a
+    // tab's session, it's only pointed out.
+    const MAX_REMOVALS = 2;
+    const REMOVALS_KEY = 'untick-marketing:protection-removals';
+    const removedTexts = new Set();
+    let pointedOutWithout = false;
+
+    // Infinity when storage is blocked, so a reload loop can't start
+    function removalCount() {
+        try { return Number(sessionStorage.getItem(REMOVALS_KEY)) || 0; } catch (e) { return Infinity; }
+    }
+
+    function countRemoval() {
+        try { sessionStorage.setItem(REMOVALS_KEY, String(removalCount() + 1)); } catch (e) { /* storage blocked */ }
+    }
+
+    function buttonLabel(btn) {
+        const value = btn instanceof HTMLInputElement ? btn.value : '';
+        return clean([btn.textContent, value, btn.getAttribute('aria-label'), btn.getAttribute('title')].join(' '));
+    }
+
+    function isRemoveButton(btn) {
+        const own = clean(btn instanceof HTMLInputElement ? btn.value : btn.textContent);
+        const named = clean(btn.getAttribute('aria-label') || btn.getAttribute('title'));
+        return (own.length <= 20 && REMOVE.test(own)) || REMOVE.test(named);
+    }
+
+    // The cart line a Remove button belongs to, if that line is shipping protection.
+    // The line is the closest ancestor showing a price; the walk stops before it reaches
+    // another line's Remove button or a checkbox.
+    function protectionItemOf(btn) {
+        if (!isRemoveButton(btn)) return null;
+        const named = clean(btn.getAttribute('aria-label') || btn.getAttribute('title'));
+        if (classify(named) === 'protection') return { node: btn.parentElement || btn, text: named };
+        for (let node = btn.parentElement, depth = 0; node && node !== document.body && depth < 6; node = node.parentElement, depth++) {
+            if (countBoxes(node) > 0) break;
+            if ([...node.querySelectorAll(BUTTON)].filter((b) => isRemoveButton(b) && isVisible(b)).length > 1) break;
+            const text = textExcept(node, btn);
+            if (text.length > 400) break;
+            if (PRICE.test(text)) return classify(text) === 'protection' ? { node, text } : null;
+        }
+        return null;
+    }
+
+    function handleRemove(btn) {
+        if (handled.has(btn) || userChose.protection || btn.disabled || !isRemoveButton(btn)) return;
+        if (!isVisible(btn)) return;
+        const item = protectionItemOf(btn);
+        if (!item) return;
+        handled.add(btn);
+        if (removedTexts.has(item.text)) return;
+        removedTexts.add(item.text);
+
+        const tooMany = removalCount() >= MAX_REMOVALS;
+        if (MODE !== 'uncheck' || tooMany) {
+            outline(item.node, '#f59e0b');
+            toast(tooMany ? 'Shipping protection keeps coming back, please remove it yourself' : 'Shipping protection found in cart', item.text);
+            console.log(LOG, 'Found shipping protection in cart:', item.text, btn);
+            return;
+        }
+
+        countRemoval();
+        clickElement(btn);
+        // A cart can update over AJAX or reload the page; a reload ends this check.
+        setTimeout(() => {
+            if (btn.isConnected && isVisible(btn) && protectionItemOf(btn)) {
+                outline(item.node, '#ef4444');
+                toast("Couldn't remove shipping protection, please remove it yourself", item.text);
+                console.warn(LOG, 'Failed to remove:', item.text, btn);
+            } else {
+                toast('Removed shipping protection', item.text);
+                console.log(LOG, 'Removed:', item.text, btn);
+            }
+        }, 2000);
+    }
+
+    // Clicking it checks out, so it's only pointed out.
+    function handleWithoutProtection(btn) {
+        if (pointedOutWithout || handled.has(btn) || userChose.protection) return;
+        const label = buttonLabel(btn);
+        if (label.length > 80 || !WITHOUT_PROTECTION.test(label) || !isVisible(btn)) return;
+        handled.add(btn);
+        pointedOutWithout = true;
+        outline(btn, '#f59e0b');
+        toast('To skip shipping protection, check out with this button', clean(btn.textContent) || label);
+        console.log(LOG, 'Pointed out checkout without protection:', label, btn);
+    }
+
     function scan() {
-        if (userChoseMarketing || !document.body) return;
+        if (!document.body) return;
         document.querySelectorAll(NATIVE).forEach((control) => handle(control, true));
         findCustomBoxes().forEach((box) => {
             if (!hasNativeControl(box)) handle(box, false);
         });
+        document.querySelectorAll(BUTTON).forEach((btn) => {
+            handleDecline(btn);
+            handleRemove(btn);
+            handleWithoutProtection(btn);
+        });
     }
 
     // ==========================================
-    // 6. TOAST
+    // 8. TOAST
     // ==========================================
     let toastHost = null;
 
@@ -310,7 +522,7 @@
     }
 
     // ==========================================
-    // 7. SCHEDULING
+    // 9. SCHEDULING
     // ==========================================
     // Throttled (not debounced) so constantly-changing pages can't starve it.
     let scanTimer = 0;
@@ -326,7 +538,7 @@
         childList: true,
         subtree: true,
         attributes: true,
-        attributeFilter: ['class', 'aria-checked', 'checked'],
+        attributeFilter: ['class', 'aria-checked', 'aria-pressed', 'checked'],
     });
 
     scan();
